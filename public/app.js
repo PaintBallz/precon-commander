@@ -675,7 +675,7 @@ function joinCreateForms() {
       <h2>Start a league</h2>
       <p class="small muted" style="margin:0">A league has ${LIMITS.min}–${LIMITS.max} players and runs pods of ${LIMITS.podMin}–${LIMITS.podMax}. Share its invite code to bring people in.</p>
       <label>League name<input name="name" maxlength="40" placeholder="e.g. Friday Night Commander"></label>
-      <label class="check"><input type="checkbox" name="addEveryone" checked> Add every player who isn't in a league yet (up to ${LIMITS.max})</label>
+      ${isAdmin() ? `<label class="check"><input type="checkbox" name="addEveryone"> Admin: add every player who isn't in a league yet (up to ${LIMITS.max})</label>` : ''}
       <button class="btn gold">Start league</button>
     </form>` : ''}
   </div>`;

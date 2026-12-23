@@ -264,16 +264,20 @@ test('password reset: admin link (no email configured) sets a new password', asy
   await ok(joe.post('/api/auth/login', { username: 'Joe', password: 'NewJoe2026' }));
 });
 
-test('starting a league brings in every player who is not in one', async () => {
+test('a new league starts with only its creator; others join with the code', async () => {
   const before = await ok(nick.get('/api/state'));
   assert.equal(before.league, null, 'no league yet');
   assert.equal((await nick.post('/api/pods', { players: ['Nick', 'Mike', 'Joe'].map(n => ({ userId: S.u[n].id })) })).status, 409, 'pods need a league');
 
-  const { league } = await ok(nick.post('/api/leagues', { name: 'Test League' }));
+  // Asking to add everyone does nothing unless a site admin asks.
+  const { league: started } = await ok(nick.post('/api/leagues', { name: 'Test League', addEveryone: true }));
+  assert.deepEqual(started.members.map(m => m.username), ['Nick'], 'nobody is added without joining');
+  for (const c of [mike, joe, dan, eve]) await ok(c.post('/api/leagues/join', { code: started.code }));
+  const { league } = await ok(nick.get('/api/state'));
   assert.equal(league.name, 'Test League');
   assert.equal(league.status, 'active');
   assert.match(league.code, /^[A-HJ-NP-Z2-9]{6}$/, 'a 6-character invite code');
-  assert.deepEqual(league.members.map(m => m.username).sort(), ['Dan', 'Eve', 'Joe', 'Mike', 'Nick'], 'every player, never the admin');
+  assert.deepEqual(league.members.map(m => m.username).sort(), ['Dan', 'Eve', 'Joe', 'Mike', 'Nick'], 'everyone who used the code');
   assert.deepEqual(league.rules, { winnerPacks: 3, loserPacks: 2, absentPacks: 1, voteBonus: 1, showDecks: true });
   assert.deepEqual(league.limits, { min: 3, max: 16, podMin: 3, podMax: 4 });
   S.league = league.id; S.code = league.code;
@@ -1673,8 +1677,8 @@ test('ending a league archives it and frees its players; deleting removes it', a
   const left = (await ok(joe.get(`/api/trades?league=${S.league}`))).trades.find(t => t.id === S.openTrade);
   assert.equal(left.status, 'closed', 'open trades close when the league ends');
   assert.equal((await nick.post('/api/pods', { league: S.league, players: ['Nick', 'Mike', 'Joe'].map(n => ({ userId: S.u[n].id })) })).status, 409, 'no new pods');
-  const { league } = await ok(fay.post('/api/leagues', { name: 'Season 2' }));
-  assert.equal(league.members.length, 6, 'a new league can sweep in everyone who is free (Gus is still in his)');
+  const { league } = await ok(admin.post('/api/leagues', { name: 'Season 2', addEveryone: true }));
+  assert.equal(league.members.length, 6, 'a site admin can add everyone who is free (Gus is still in his)');
   for (const [c, precon] of [[nick, 'Season 2 Nick'], [mike, 'Season 2 Mike'], [joe, 'Season 2 Joe']]) await ok(c.put(`/api/leagues/${league.id}/precon`, { precon }));
 
   assert.equal((await gus.del(`/api/leagues/${S.gusLeague}`)).status, 403);

@@ -318,8 +318,9 @@ app.get('/api/leagues/:id', (req, res) => {
   res.json({ league: leagueView(req, l), standings: standings(l.id), events: leagueEvents(l.id) });
 });
 
-// Any player can start a league (if they're not already in one). By default
-// every player who isn't in an active league joins it right away (up to 16).
+// Any player can start a league (if they're not already in one), and
+// others join with its invite code. Only a site admin can also add every player
+// who isn't in an active league (up to 16); from anyone else it's ignored.
 app.post('/api/leagues', wrap(async (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 40) || `League ${listLeagues().length + 1}`;
   if (!req.user.adminAccount) {
@@ -329,7 +330,7 @@ app.post('/api/leagues', wrap(async (req, res) => {
   const league = createLeague({ name, createdBy: req.user.id, wheel: globalSettings() });
   const joined = [];
   if (!req.user.adminAccount) { addMember(league.id, req.user.id, req.user.id); joined.push(req.user.username); }
-  if (req.body?.addEveryone !== false) {
+  if (req.user.isAdmin && req.body?.addEveryone === true) {
     for (const u of listUsers()) {
       if (joined.length >= LEAGUE_MAX) break;
       if (u.is_admin || u.is_test || u.id === req.user.id || activeLeagueOf(u.id)) continue;
