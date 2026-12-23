@@ -190,6 +190,21 @@ test('serves the app shell and assets', async () => {
   assert.doesNotMatch(app, /booster box|open box/i, 'no booster boxes in the UI');
 });
 
+test('the signed-out home page: its script, pictures and wheel are public, and nothing else is', async () => {
+  const home = await anon.get('/');
+  assert.match(home.text, /<meta name="description" content="[^"]{60,}"/);
+  const app = await anon.get(home.text.match(/\/app\.js\?v=\w+/)[0]);
+  const js = app.text.match(/import\('\.(\/landing\.js\?v=\w+)'\)/);
+  assert.ok(js, 'landing.js is loaded on demand, with a content version');
+  const page = await anon.get(js[1]);
+  assert.match(page.headers.get('cache-control'), /immutable/);
+  for (const [, file] of page.text.matchAll(/shot\('(\w+)'/g)) assert.equal((await anon.get(`/landing/${file}.webp`)).status, 200, `${file} picture`);
+  const wheel = await anon.get('/api/landing');
+  assert.equal(wheel.status, 200, 'no login needed');
+  assert.deepEqual(Object.keys(wheel.json), ['sets'], 'set names only');
+  assert.ok(wheel.json.sets.length > 5 && wheel.json.sets.every(s => s.length === 2 && s[0] && s[1]));
+});
+
 test('the league is behind a login', async () => {
   for (const url of ['/api/state', '/api/sets', '/api/pools', '/api/history', '/api/events']) {
     assert.equal((await anon.get(url)).status, 401, `${url} needs a login`);

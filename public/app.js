@@ -331,7 +331,8 @@ function applyWatch(podId, w) {
 }
 window.addEventListener('hashchange', () => {
   if (location.hash.startsWith('#reset')) { showAuth(); return; }
-  if (!S.me || S.me.mustChange) return;
+  if (!S.me) { showAuth(); return; } // an invite link pasted while signed out
+  if (S.me.mustChange) return;
   parseRoute(); render(); window.scrollTo(0, 0);
 });
 
@@ -366,30 +367,58 @@ function confirmBox(title, body, okLabel = 'OK', danger = false) {
 }
 
 // =============== LOGIN / SIGN UP / RESET ===============
-let authMode = 'login';
+// Signed out there are two screens. The home page (landing.js) is for anyone who
+// just arrives. A link into the site (an invite, a Discord link, a tab open
+// when the session ended) gets a small sign-in box and carries on from there.
+let landing = null;
+function leaveLanding() { landing?.stop?.(); landing = null; document.body.classList.remove('landing'); }
 function showAuth() {
   $('#top').hidden = true;
   $('#fbBtn').hidden = true; $('#fbOr').hidden = true;
   stopWheelLoop();
   const view = $('#view');
   const resetToken = location.hash.startsWith('#reset') ? new URLSearchParams(location.hash.split('?')[1] || '').get('token') : null;
-  if (resetToken) return renderReset(view, resetToken);
-  if (S.me?.mustChange) return renderMustChange(view);
+  if (resetToken) { leaveLanding(); return renderReset(view, resetToken); }
+  if (S.me?.mustChange) { leaveLanding(); return renderMustChange(view); }
+  if (location.hash.length < 2) return showLanding(view);
+  leaveLanding();
   // An invite link: new players most likely need an account first.
   const invited = location.hash.startsWith('#join');
-  if (invited && !S.inviteSeen) { S.inviteSeen = true; authMode = 'signup'; }
-  const tabs = `<div class="auth-tabs">
-      <button data-m="login" class="${authMode === 'login' ? 'sel' : ''}">Log in</button>
-      <button data-m="signup" class="${authMode === 'signup' ? 'sel' : ''}">Sign up</button>
-    </div>`;
+  view.innerHTML = `<div class="auth-wrap"><div><div class="panel auth-box">
+      <div class="auth-brand"><img src="/favicon.svg" alt="" width="44" height="44"><div><h1>Pre-Con <b>Commander</b></h1><p class="muted small">League pods, one wheel spin, every pull tracked.</p></div></div>
+      ${invited ? `<p class="panel invite-note small">${I.flag} You've been invited to a league. Sign up (or log in) and you'll go straight to it.</p>` : ''}
+      <div id="authBox"></div>
+    </div><p class="small auth-about"><a href="/">What is Pre-Con Commander?</a></p></div></div>`;
+  mountAuth($('#authBox', view), invited ? 'signup' : 'login');
+  $('input', view)?.focus();
+}
+async function showLanding(view) {
+  if (landing) return; // already there
+  const mine = landing = {};
+  document.body.classList.add('landing');
+  view.innerHTML = '<div class="spinner"></div>';
+  try {
+    const { renderLanding } = await import('./landing.js');
+    if (landing !== mine) return; // signed in, or followed a link, while it loaded
+    landing = renderLanding(view, { mountAuth, login: async f => { try { await enterApp((await post('/auth/login', f)).user); } catch (err) { fail(err); } } });
+  } catch {
+    // The page's script couldn't load: signing in must still work.
+    if (landing !== mine) return;
+    leaveLanding();
+    view.innerHTML = '<div class="auth-wrap"><div class="panel auth-box" id="authBox"></div></div>';
+    mountAuth($('#authBox', view), 'login');
+  }
+}
+// The log in / sign up / forgot-password form, drawn into any box.
+function mountAuth(box, mode = 'login') {
   const forms = {
-    login: `<form id="authForm" class="grid">
+    login: `<form class="grid">
         <label>Username or email<input name="username" autocomplete="username" required maxlength="254"></label>
         <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
         <button class="btn gold big">Log in</button>
         <button type="button" class="link-btn" data-m="forgot">Forgot your password?</button>
       </form>`,
-    signup: `<form id="authForm" class="grid">
+    signup: `<form class="grid">
         <label>Username<input name="username" autocomplete="username" required minlength="3" maxlength="20" pattern="[A-Za-z0-9_\\-]{3,20}" title="3–20 letters, numbers, _ or -"></label>
         <label>Email <span class="dim small">(to recover your account)</span><input name="email" type="email" autocomplete="email" required maxlength="254"></label>
         <label>Password<input name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
@@ -397,38 +426,37 @@ function showAuth() {
         <label class="check consent"><input type="checkbox" name="agree" value="yes" required><span>I'm 13 or older and agree to the <a href="/terms" target="_blank">Terms of Use</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</span></label>
         <button class="btn gold big">Create account</button>
       </form>`,
-    forgot: `<form id="authForm" class="grid">
+    forgot: `<form class="grid">
         <p class="muted" style="margin:0">Enter the email on your account and we'll send you a link to set a new password.</p>
         <label>Email<input name="email" type="email" autocomplete="email" required maxlength="254"></label>
         <button class="btn gold big">Send reset link</button>
         <button type="button" class="link-btn" data-m="login">Back to log in</button>
       </form>`,
   };
-  view.innerHTML = `<div class="auth-wrap"><div class="panel auth-box">
-      <div class="auth-brand"><img src="/favicon.svg" alt="" width="44" height="44"><div><h1>Pre-Con <b>Commander</b></h1><p class="muted small">League pods, one wheel spin, every pull tracked.</p></div></div>
-      ${invited ? `<p class="panel invite-note small">${I.flag} You've been invited to a league. Sign up (or log in) and you'll go straight to it.</p>` : ''}
-      ${authMode === 'forgot' ? '<h2>Reset password</h2>' : tabs}
-      ${forms[authMode]}
-    </div></div>`;
-  $$('[data-m]', view).forEach(b => b.onclick = () => { authMode = b.dataset.m; showAuth(); });
-  $('#authForm', view).onsubmit = async e => {
+  box.innerHTML = `${mode === 'forgot' ? '<h2>Reset password</h2>' : `<div class="auth-tabs">
+      <button type="button" data-m="login" class="${mode === 'login' ? 'sel' : ''}">Log in</button>
+      <button type="button" data-m="signup" class="${mode === 'signup' ? 'sel' : ''}">Sign up</button>
+    </div>`}${forms[mode]}`;
+  const wireModes = () => $$('[data-m]', box).forEach(b => b.onclick = () => { mountAuth(box, b.dataset.m); $('input', box)?.focus({ preventScroll: true }); });
+  wireModes();
+  $('form', box).onsubmit = async e => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.target));
     const btn = $('button.gold', e.target); btn.disabled = true;
     try {
-      if (authMode === 'forgot') {
+      if (mode === 'forgot') {
         const r = await post('/auth/forgot', f);
-        view.querySelector('.auth-box form').outerHTML = r.emailEnabled
+        if (!e.target.isConnected) return; // they've moved on to another form
+        e.target.outerHTML = r.emailEnabled
           ? `<p>If an account uses <b>${esc(f.email)}</b>, a reset link is on its way. It works for one hour.</p><button class="btn" data-m="login">Back to log in</button>`
           : `<p>Email sending isn't set up yet. Ask the league admin for a password reset link.</p><button class="btn" data-m="login">Back to log in</button>`;
-        $$('[data-m]', view).forEach(b => b.onclick = () => { authMode = b.dataset.m; showAuth(); });
+        wireModes();
         return;
       }
-      const r = await post(authMode === 'signup' ? '/auth/signup' : '/auth/login', f);
+      const r = await post(mode === 'signup' ? '/auth/signup' : '/auth/login', f);
       await enterApp(r.user);
     } catch (err) { fail(err); btn.disabled = false; }
   };
-  $('input', view)?.focus();
 }
 
 function passwordFields(withCurrent) {
@@ -476,6 +504,8 @@ function renderReset(view, token) {
 async function enterApp(user) {
   S.me = user;
   if (user.mustChange) { showAuth(); return; }
+  leaveLanding();
+  window.scrollTo(0, 0);
   $('#view').innerHTML = '<div class="spinner"></div>';
   await Promise.all([loadState(), loadSets()]);
   for (const pod of S.pods) if (pod.spin) S.seenSpins.add(pod.spin.id);
@@ -487,7 +517,7 @@ async function enterApp(user) {
 
 async function logout() {
   try { await post('/auth/logout'); } catch { /* already gone */ }
-  S.me = null; authMode = 'login';
+  S.me = null;
   es?.close(); es = null;
   history.replaceState(null, '', '#');
   showAuth();

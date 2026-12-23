@@ -24,6 +24,8 @@ and packs live.
 
 ## Features
 
+- **A home page to try first.** Visitors can spin the real wheel and see the main screens before
+  signing up (`public/landing.js`; its pictures are from a demo league with made-up players).
 - **Real boosters.** Most sets, from Alpha to today, open with their real print sheets and slot
   odds. The few without booster data on record get a pack built with the layout of that era.
   Never a Collector Booster.

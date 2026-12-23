@@ -77,7 +77,7 @@ app.use(express.json({ limit: '200kb', verify: (req, res, buf) => { if (req.url 
 // is a new URL and phones never mix a fresh page with a stale script.
 const PUBLIC = path.join(ROOT, 'public');
 const ASSET_VERSION = crypto.createHash('sha1')
-  .update(['app.js', 'styles.css', 'decklist.js'].map(f => fs.readFileSync(path.join(PUBLIC, f))).join('\0'))
+  .update(['app.js', 'styles.css', 'decklist.js', 'landing.js'].map(f => fs.readFileSync(path.join(PUBLIC, f))).join('\0'))
   .digest('hex').slice(0, 10);
 const INDEX_HTML = fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8')
   .replace('/styles.css"', `/styles.css?v=${ASSET_VERSION}"`)
@@ -85,10 +85,11 @@ const INDEX_HTML = fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8')
   .replace('<!--discord-invite-->', discordInvite()
     ? `<a class="btn sm discord-join" href="${discordInvite()}" target="_blank" rel="noopener">Join the Discord</a>`
     : '');
-// app.js imports decklist.js; give that import the same version stamp so it
-// can be cached as long as app.js.
+// app.js imports decklist.js (and landing.js when signed out); those imports get
+// the same version stamp so they can be cached as long as app.js.
 const APP_JS = fs.readFileSync(path.join(PUBLIC, 'app.js'), 'utf8')
-  .replace("from './decklist.js'", `from './decklist.js?v=${ASSET_VERSION}'`);
+  .replace("from './decklist.js'", `from './decklist.js?v=${ASSET_VERSION}'`)
+  .replace("import('./landing.js')", `import('./landing.js?v=${ASSET_VERSION}')`);
 app.get(['/', '/index.html'], (req, res) => {
   res.set('Cache-Control', 'no-cache').type('html').send(INDEX_HTML);
 });
@@ -131,6 +132,13 @@ interactionsRoute(app, { onRsvp: (id, userId, answer) => {
   if (r.ok) broadcast('state', { leagueId: r.night.league_id, night: id });
   return r;
 } });
+// The home page's wheel, for visitors who aren't signed in: just the names of
+// the sets on the site's default wheel. Nothing about leagues or players.
+app.get('/api/landing', wrap(async (req, res) => {
+  const sets = await allSets();
+  const nameOf = new Map(sets.map(s => [s.code, s.name]));
+  res.set('Cache-Control', 'public, max-age=600').json({ sets: wheelFor(sets, globalSettings()).map(w => [w.code, nameOf.get(w.code)]) });
+}));
 app.use('/api', requireAuth);
 authRoutes(app, wrap, () => broadcast('state'));
 
