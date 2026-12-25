@@ -54,6 +54,15 @@ function verifyPassword(pw, stored) {
   return crypto.timingSafeEqual(want, got);
 }
 const token = () => crypto.randomBytes(32).toString('base64url');
+// Session cookies and reset links are stored only as a hash, so a copy of the
+// database (or a downloaded backup) can't be used to sign in as anyone.
+const hashToken = t => 'h:' + crypto.createHash('sha256').update(String(t)).digest('base64url');
+// Tokens from before that are hashed once, so players stay signed in. Admins'
+// are dropped instead: older backups still hold them in readable form.
+for (const table of ['sessions', 'reset_tokens']) {
+  db.prepare(`DELETE FROM ${table} WHERE token NOT LIKE 'h:%' AND user_id IN (SELECT id FROM users WHERE is_admin = 1 OR staff = 1)`).run();
+  for (const { token: t } of db.prepare(`SELECT token FROM ${table} WHERE token NOT LIKE 'h:%'`).all()) db.prepare(`UPDATE ${table} SET token = ? WHERE token = ?`).run(hashToken(t), t);
+}
 // Checked against when the username doesn't exist, so a wrong username takes as
 // long as a wrong password (timing can't reveal which accounts exist).
 const DUMMY_HASH = hashPassword(crypto.randomBytes(16).toString('hex'));
@@ -100,19 +109,21 @@ function parseCookies(header = '') {
   const out = {};
   for (const part of header.split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i < 1) continue;
+    const v = part.slice(i + 1).trim();
+    try { out[part.slice(0, i).trim()] = decodeURIComponent(v); } catch { out[part.slice(0, i).trim()] = v; }
   }
   return out;
 }
 function startSession(req, res, userId) {
   const t = token();
-  db.prepare('INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)').run(t, userId, Date.now() + SESSION_DAYS * 864e5);
+  db.prepare('INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)').run(hashToken(t), userId, Date.now() + SESSION_DAYS * 864e5);
   const secure = req.secure || req.get('x-forwarded-proto') === 'https';
   res.setHeader('Set-Cookie', `${COOKIE}=${t}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${secure ? '; Secure' : ''}`);
 }
 function endSession(req, res) {
   const t = parseCookies(req.headers.cookie)[COOKIE];
-  if (t) db.prepare('DELETE FROM sessions WHERE token = ?').run(t);
+  if (t) db.prepare('DELETE FROM sessions WHERE token = ?').run(hashToken(t));
   res.setHeader('Set-Cookie', `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
 }
 export const sessionToken = req => parseCookies(req.headers.cookie)[COOKIE] || null;
@@ -120,8 +131,8 @@ export const sessionToken = req => parseCookies(req.headers.cookie)[COOKIE] || n
 function sessionOf(req) {
   const t = sessionToken(req);
   if (!t) return null;
-  const s = db.prepare('SELECT user_id, expires_at, view_as FROM sessions WHERE token = ?').get(t);
-  if (!s || s.expires_at < Date.now()) { if (s) db.prepare('DELETE FROM sessions WHERE token = ?').run(t); return null; }
+  const s = db.prepare('SELECT user_id, expires_at, view_as FROM sessions WHERE token = ?').get(hashToken(t));
+  if (!s || s.expires_at < Date.now()) { if (s) db.prepare('DELETE FROM sessions WHERE token = ?').run(hashToken(t)); return null; }
   const user = getUser(s.user_id);
   if (!user || user.suspended_at) return null;
   return { token: t, user, viewAs: (user.is_admin || user.staff) && s.view_as ? getUser(s.view_as) : null };
@@ -131,7 +142,7 @@ const sessionUser = req => sessionOf(req)?.user || null;
 // read-only, until the admin stops.
 export function setViewAs(req, userId) {
   const t = sessionToken(req);
-  if (t) db.prepare('UPDATE sessions SET view_as = ? WHERE token = ?').run(userId || null, t);
+  if (t) db.prepare('UPDATE sessions SET view_as = ? WHERE token = ?').run(userId || null, hashToken(t));
 }
 // Signs a player out on every device.
 export const endAllSessions = userId => db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId).changes;
@@ -146,8 +157,21 @@ const SIGNUP_WINDOW = 60 * 60e3, MAX_SIGNUPS = Number(process.env.SIGNUPS_PER_HO
 // (clientIp, from ratelimit.js, reads CF-Connecting-IP only from the local tunnel.)
 function throttled(key, windowMs = WINDOW, max = MAX_FAILS) {
   const list = (failures.get(key) || []).filter(t => t > Date.now() - windowMs);
-  failures.set(key, list);
+  if (list.length) failures.set(key, list); else failures.delete(key);
   return list.length >= max;
+}
+// Forget old attempts, so the map can't grow without bound.
+setInterval(() => {
+  const cutoff = Date.now() - SIGNUP_WINDOW;
+  for (const [k, list] of failures) if (list.at(-1) <= cutoff) failures.delete(k);
+}, 10 * 60e3).unref();
+// "Type your current password" checks count per account, so someone holding a
+// signed-in phone can't guess the password behind it.
+function confirmPassword(user, pw, wrong) {
+  const key = `confirm|${user.id}`;
+  if (throttled(key)) throw new AuthError(429, 'Too many tries. Wait 15 minutes.');
+  if (!verifyPassword(pw || '', user.pass_hash)) { noteFailure(key); throw new AuthError(400, wrong); }
+  failures.delete(key);
 }
 const noteFailure = key => failures.set(key, [...(failures.get(key) || []), Date.now()]);
 
@@ -207,6 +231,8 @@ export function authRoutes(app, wrap, onChange = () => {}) {
 
   app.post('/api/auth/login', wrap(async (req, res) => {
     const login = String(req.body?.username || '').trim();
+    // Longer than any username or email: not an account, and not worth remembering.
+    if (login.length > 254) throw new AuthError(401, 'Wrong username or password.');
     const key = `${clientIp(req)}|${login.toLowerCase()}`;
     const ipKey = `login-ip|${clientIp(req)}`;
     if (throttled(key) || throttled(ipKey, WINDOW, MAX_IP_FAILS)) throw new AuthError(429, 'Too many tries. Wait 15 minutes, or reset your password.');
@@ -227,14 +253,14 @@ export function authRoutes(app, wrap, onChange = () => {}) {
 
   app.post('/api/auth/password', wrap(async (req, res) => {
     const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
-    if (!verifyPassword(req.body?.current || '', u.pass_hash)) throw new AuthError(400, 'Your current password is wrong.');
+    confirmPassword(u, req.body?.current, 'Your current password is wrong.');
     const pw = req.body?.password;
     checkPassword(pw);
     if (pw === req.body?.current) throw new AuthError(400, 'Pick a different password from the current one.');
     setPassword(u.id, pw);
     // Sign out every other device.
     const t = parseCookies(req.headers.cookie)[COOKIE];
-    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(u.id, t);
+    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(u.id, hashToken(t));
     res.json({ user: selfUser(getUser(u.id)) });
   }));
 
@@ -243,6 +269,12 @@ export function authRoutes(app, wrap, onChange = () => {}) {
     if (b.email != null) {
       const email = String(b.email).trim().toLowerCase();
       checkEmail(email);
+      // Reset links go to this address, so changing it takes the password.
+      const mine = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+      if (mine.email_hash !== hashEmail(email)) {
+        if (!b.password) throw new AuthError(400, 'Enter your current password to change your email.');
+        confirmPassword(mine, b.password, 'Your current password is wrong.');
+      }
       const other = db.prepare('SELECT id FROM users WHERE email_hash = ?').get(hashEmail(email));
       if (other && other.id !== req.user.id) throw new AuthError(409, 'An account already uses that email.');
       db.prepare('UPDATE users SET email = ?, email_hash = ? WHERE id = ?').run(encryptEmail(email), hashEmail(email), req.user.id);
@@ -264,6 +296,7 @@ export function authRoutes(app, wrap, onChange = () => {}) {
       const discordId = String(b.discordId).trim();
       if (discordId && !DISCORD_ID_RE.test(discordId)) throw new AuthError(400, 'A Discord user ID is 17 to 20 digits. In Discord, turn on Developer Mode, then right-click your name and choose Copy User ID.');
       if (decryptDiscordId(getUser(req.user.id).discord_id) !== discordId) {
+        if (discordId && db.prepare('SELECT 1 FROM users WHERE discord_hash = ? AND id != ?').get(hashDiscordId(discordId), req.user.id)) throw new AuthError(409, 'Another account already uses that Discord ID. If it\'s yours, ask the admin.');
         db.prepare('UPDATE users SET discord_id = ?, discord_hash = ? WHERE id = ?').run(discordId ? encryptDiscordId(discordId) : null, discordId ? hashDiscordId(discordId) : null, req.user.id);
         pingsChanged(req.user.id);
       }
@@ -280,20 +313,21 @@ export function authRoutes(app, wrap, onChange = () => {}) {
     if (throttled(key)) throw new AuthError(429, 'Too many reset requests. Try again later.');
     noteFailure(key);
     const u = email && db.prepare('SELECT id, username, email FROM users WHERE email_hash = ?').get(hashEmail(email));
-    if (u) {
+    // Done a random moment after answering, so neither this answer's timing nor the next one's shows that the account exists.
+    if (u) setTimeout(() => {
       const link = createResetLink(u.id);
-      await sendMail({
+      sendMail({
         to: decryptEmail(u.email),
         subject: 'Reset your Pre-Con Commander password',
         text: `Hi ${u.username},\n\nUse this link to set a new password (it works for ${RESET_MINUTES} minutes):\n${link}\n\nIf you didn't ask for this, you can ignore this email.`,
       }).catch(err => console.error('Reset email failed:', err.message));
-    }
+    }, 250 + Math.random() * 1000);
     res.json({ ok: true, emailEnabled: true });
   }));
 
   app.post('/api/auth/reset', wrap(async (req, res) => {
     const t = String(req.body?.token || '');
-    const row = t && db.prepare('SELECT user_id, expires_at FROM reset_tokens WHERE token = ?').get(t);
+    const row = t && db.prepare('SELECT user_id, expires_at FROM reset_tokens WHERE token = ?').get(hashToken(t));
     if (!row || row.expires_at < Date.now()) throw new AuthError(400, 'This reset link is invalid or has expired. Ask for a new one.');
     checkPassword(req.body?.password);
     setPassword(row.user_id, req.body.password);
@@ -307,7 +341,7 @@ export function authRoutes(app, wrap, onChange = () => {}) {
   // deleted this way: the league needs one.
   app.post('/api/auth/delete', wrap(async (req, res) => {
     const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
-    if (!verifyPassword(req.body?.password || '', u.pass_hash)) throw new AuthError(400, 'That password is wrong.');
+    confirmPassword(u, req.body?.password, 'That password is wrong.');
     if (u.is_admin) throw new AuthError(409, 'The admin account can\'t be deleted: the league needs an admin.');
     deleteAccount(u.id);
     res.setHeader('Set-Cookie', `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
@@ -373,6 +407,6 @@ export function deleteAccount(userId) {
 function createResetLink(userId) {
   const t = token();
   db.prepare('DELETE FROM reset_tokens WHERE expires_at < ?').run(Date.now());
-  db.prepare('INSERT INTO reset_tokens (token, user_id, expires_at) VALUES (?, ?, ?)').run(t, userId, Date.now() + RESET_MINUTES * 60e3);
+  db.prepare('INSERT INTO reset_tokens (token, user_id, expires_at) VALUES (?, ?, ?)').run(hashToken(t), userId, Date.now() + RESET_MINUTES * 60e3);
   return `${PUBLIC_URL}/#reset?token=${t}`;
 }

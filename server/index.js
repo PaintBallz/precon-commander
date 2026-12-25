@@ -37,7 +37,7 @@ import { openPack, hasRealPack, realPackKind, localPackSets, sheetOdds } from '.
 import { requireAuth, requireAdmin, authRoutes, seedAdmin, listUsers, getUser, selfUser, deleteAccount } from './auth.js';
 import { importDeck, editDeck, getDeck, deleteDeck, DeckError, startFromPool, changeDeck, linkDeckToPool, savePodDeck, podDeck, podDeckKeys, podDeckList, houseStatus } from './decks.js';
 import { playerStats, seasonRecap } from './stats.js';
-import { discordInvite, discordEnabled, leagueEndedPost, podChanged, podDeleted, keepPingsTidy, testPing, interactionsRoute, buttonsEnabled } from './discord.js';
+import { discordInvite, discordEnabled, leagueEndedPost, podChanged, podDeleted, keepPingsTidy, testPing, interactionsRoute, buttonsEnabled, inAllowedLeague } from './discord.js';
 import { cached, cachedSync, clearCache } from './cache.js';
 import { rateLimit, streamSlot } from './ratelimit.js';
 import { adminRoutes, currentAnnouncement } from './admin.js';
@@ -61,7 +61,7 @@ app.set('trust proxy', 'loopback, uniquelocal');
 // MIME sniffing, no full URLs in Referer, and HTTPS-only once served over HTTPS.
 app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'");
+  res.setHeader('Content-Security-Policy', "script-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'");
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=15552000');
@@ -272,11 +272,12 @@ function leagueView(req, l) {
     id: l.id, name: l.name, status: l.status, createdAt: l.createdAt, endedAt: l.endedAt, createdBy: creatorName(l),
     leagueAdmin: adminId ? { id: adminId, username: getUser(adminId)?.username } : null,
     canManage: req.user.isAdmin || isLeagueAdmin(req, l),
-    code: member || req.user.isAdmin ? l.code : null, rules: l.rules, house: l.house, members, isMember: member,
+    code: member || req.user.isAdmin ? l.code : null, rules: l.rules, house: l.house, discord: l.discord, members, isMember: member,
     limits: { min: LEAGUE_MIN, max: LEAGUE_MAX, podMin: POD_MIN, podMax: POD_MAX },
   };
 }
-const leagueList = () => listLeagues().map(l => ({ id: l.id, name: l.name, status: l.status, members: l.members, pods: l.pods, createdAt: l.createdAt, endedAt: l.endedAt }));
+// Abandoned leagues (nobody in them, nothing played) only show to admins.
+const leagueList = req => listLeagues().filter(l => req.user.isAdmin || l.members || l.pods).map(l => ({ id: l.id, name: l.name, status: l.status, members: l.members, pods: l.pods, createdAt: l.createdAt, endedAt: l.endedAt }));
 
 // Standings for a league: from its finished pods, plus how many pods each
 // member missed (and the packs that earned them).
@@ -310,7 +311,7 @@ function computeStandings(leagueId) {
   return [...rows.values()].sort((a, b) => b.wins - a.wins || (b.wins / (b.pods || 1)) - (a.wins / (a.pods || 1)) || b.pods - a.pods || a.name.localeCompare(b.name));
 }
 
-app.get('/api/leagues', (req, res) => res.json({ leagues: leagueList(), myLeagueId: activeLeagueOf(req.user.id)?.id || null }));
+app.get('/api/leagues', (req, res) => res.json({ leagues: leagueList(req), myLeagueId: activeLeagueOf(req.user.id)?.id || null }));
 
 app.get('/api/leagues/:id', (req, res) => {
   const l = getLeague(req.params.id);
@@ -321,13 +322,16 @@ app.get('/api/leagues/:id', (req, res) => {
 // Any player can start a league (if they're not already in one), and
 // others join with its invite code. Only a site admin can also add every player
 // who isn't in an active league (up to 16); from anyone else it's ignored.
+const LEAGUES_PER_DAY = 3;
 app.post('/api/leagues', wrap(async (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 40) || `League ${listLeagues().length + 1}`;
   if (!req.user.adminAccount) {
     const current = activeLeagueOf(req.user.id);
     if (current) throw new HttpError(409, `You're already in ${current.name}. Leave it first to start a new league.`);
   }
-  const league = createLeague({ name, createdBy: req.user.id, wheel: globalSettings() });
+  const today = db.prepare('SELECT COUNT(*) AS n FROM leagues WHERE created_by = ? AND created_at > ?').get(req.user.id, new Date(Date.now() - 864e5).toISOString()).n;
+  if (!req.user.isAdmin && today >= LEAGUES_PER_DAY) throw new HttpError(429, `You can start ${LEAGUES_PER_DAY} leagues a day. Try again tomorrow.`);
+  const league = createLeague({ name, createdBy: req.user.id, wheel: globalSettings(), discord: req.user.isAdmin });
   const joined = [];
   if (!req.user.adminAccount) { addMember(league.id, req.user.id, req.user.id); joined.push(req.user.username); }
   if (req.user.isAdmin && req.body?.addEveryone === true) {
@@ -631,6 +635,7 @@ app.put('/api/leagues/:id', wrap(async (req, res) => {
     changes.name = String(b.name).trim().slice(0, 40);
     if (!changes.name) throw new HttpError(400, 'Give the league a name.');
   }
+  if (b.discord != null && !!b.discord !== league.discord) { requireAdmin(req); changes.discord = !!b.discord; }
   if (b.rules && typeof b.rules === 'object') {
     const rules = { ...league.rules };
     for (const [k, [lo, hi]] of Object.entries(RULE_LIMITS)) {
@@ -680,6 +685,7 @@ app.put('/api/leagues/:id', wrap(async (req, res) => {
   const houseBefore = league.house;
   const decksBefore = league.rules.showDecks !== false;
   const updated = updateLeague(league.id, changes);
+  if (changes.discord != null) logAdmin(req, { action: 'league-discord', summary: `${changes.discord ? 'Allowed' : 'Stopped'} ${league.name}'s Discord posts.`, leagueId: league.id });
   if (changes.rules) {
     const r = changes.rules;
     const by = req.user.isAdmin ? 'The site admin' : `${req.user.username} (league admin)`;
@@ -863,7 +869,7 @@ app.get('/api/state', wrap(async (req, res) => {
   res.json({
     version, me: req.realUser ? req.user : selfUser(getUser(req.user.id)), myLeagueId: mine?.id || null,
     announcement: currentAnnouncement(), viewAs: req.realUser ? { admin: req.realUser.username } : null,
-    league: leagueView(req, league), leagues: leagueList(),
+    league: leagueView(req, league), leagues: leagueList(req),
     pods: running.map(p => view(req, p)),
     openPods: openPodIds.map(id => view(req, loadPod(id))).filter(Boolean),
     members: league ? leagueMembers(league.id).map(m => ({ id: m.id, username: m.username, precon: m.precon, commander: m.commander })) : [],
@@ -1337,6 +1343,7 @@ app.post('/api/discord/test-ping', wrap(async (req, res) => {
   if (!discordEnabled()) throw new HttpError(409, "This site isn't connected to Discord.");
   const id = decryptDiscordId(db.prepare('SELECT discord_id FROM users WHERE id = ?').get(req.user.id)?.discord_id);
   if (!id) throw new HttpError(400, 'Save your Discord user ID first.');
+  if (!inAllowedLeague(req.user.id)) throw new HttpError(403, "Your league isn't set up for Discord yet. Ask the site admin to allow it.");
   if (Date.now() - (testPings.get(req.user.id) || 0) < 60e3) throw new HttpError(429, 'One test ping a minute. Check the channel for the last one.');
   testPings.set(req.user.id, Date.now());
   res.json({ ok: await testPing(id) });

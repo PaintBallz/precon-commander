@@ -284,7 +284,7 @@ export function tradeRoutes(app, { wrap, HttpError, broadcast, viewLeague }) {
       : !get.length ? `${sName} gave ${cardList(give)} to ${mName}.`
       : `${sName} traded ${cardList(give)} to ${mName} for ${cardList(get)}.`;
     logEvent(league.id, 'trade', me, text);
-    tradePost(text, league.name).catch(() => {});
+    tradePost(text, league).catch(() => {});
     changed(t, { to: sender, from: me, kind: 'accepted' });
     res.json({ trade: viewTrade(getTrade(t.id), me) });
   }));

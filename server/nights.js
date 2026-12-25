@@ -10,6 +10,8 @@ import { nightChanged, nightReminder, setNightSource } from './discord.js';
 import { assertMove } from './lifecycle.js';
 
 export const NIGHTS_OPEN_MAX = 3;
+// Each one can ping a Discord role, so propose-and-cancel is capped per player.
+const NIGHTS_PER_DAY = 5;
 const ANSWERS = ['yes', 'maybe', 'no'];
 // A night stays "on" (shown, answerable) until 12 hours after it starts.
 const AFTER_MS = 12 * 3600e3;
@@ -131,6 +133,8 @@ export function nightRoutes(app, { wrap, HttpError, broadcast, viewLeague, canMa
     if (t < Date.now() + 5 * 60e3) throw new HttpError(400, 'Pick a time in the future.');
     if (t > Date.now() + 180 * 24 * 3600e3) throw new HttpError(400, 'Pick a date within the next 6 months.');
     if (openCount(l.id) >= NIGHTS_OPEN_MAX) throw new HttpError(409, `There can be ${NIGHTS_OPEN_MAX} game nights up for RSVP at once. Wait for one to pass, or cancel one.`);
+    const today = db.prepare('SELECT COUNT(*) AS n FROM game_nights WHERE created_by = ? AND created_at > ?').get(req.user.id, new Date(Date.now() - 864e5).toISOString()).n;
+    if (!req.user.isAdmin && today >= NIGHTS_PER_DAY) throw new HttpError(429, `You can propose ${NIGHTS_PER_DAY} game nights a day. Try again tomorrow.`);
     const note = String(req.body?.note || '').trim().replace(/\s+/g, ' ').slice(0, 120);
     const id = crypto.randomBytes(9).toString('base64url');
     db.prepare('INSERT INTO game_nights (id, league_id, created_by, starts_at, note, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')

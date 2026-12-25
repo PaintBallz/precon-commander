@@ -67,6 +67,7 @@ and packs live.
   Yes, Maybe or No, on the site or with buttons on the Discord post. Pods of 3–4 are suggested
   from who's coming, with a Start pod button. A few hours before, the channel gets a reminder.
 - **Discord.** Finished pods, season recaps and announcements can be posted to a Discord channel.
+  Only leagues a site admin has allowed (League page → Admin) can post or ping.
 - **Suggest a feature.** Players send ideas and bug reports and can see the replies.
 - **League tools.** Whoever starts a league can set its rules (pack counts, the vote, and whether
   players can see each other's decks) and manage its players. Site admins

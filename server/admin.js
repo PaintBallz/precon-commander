@@ -351,6 +351,8 @@ export function adminRoutes(app, { wrap, HttpError, broadcast, viewLeague, requi
   }));
   app.get('/api/admin/backups/:name', wrap(async (req, res) => {
     requireAdmin(req);
+    // A backup holds every account's password hash, the main admin's included.
+    if (!req.user.adminAccount) throw new HttpError(403, 'Only the main admin account can download backups.');
     const file = backupFile(req.params.name);
     if (!file) throw new HttpError(404, 'No such backup.');
     res.set('Cache-Control', 'no-store');

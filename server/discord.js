@@ -68,6 +68,11 @@ if (pullsNew) db.prepare(`INSERT OR IGNORE INTO discord_pulls (pod_id, user_id, 
   SELECT pp.pod_id, pp.user_id, NULL, ? FROM pod_players pp JOIN pods p ON p.id = pp.pod_id
   WHERE p.spin_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pod_packs k WHERE k.pod_id = p.id AND k.status != 'opened' AND k.user_id IN (SELECT user_id FROM pod_players WHERE pod_id = p.id))`).run(new Date().toISOString());
 
+// Only leagues a site admin has allowed may post or ping (leagues.discord).
+const leagueAllowed = id => !!db.prepare('SELECT discord FROM leagues WHERE id = ?').get(id || '')?.discord;
+// Test pings: only for players in an allowed league.
+export const inAllowedLeague = userId => !!db.prepare("SELECT 1 FROM league_members m JOIN leagues l ON l.id = m.league_id WHERE m.user_id = ? AND m.left_at IS NULL AND l.status = 'active' AND l.discord = 1").get(userId);
+
 // ---------- talking to the webhook ----------
 // Everything goes out one call at a time so a burst can't trip Discord's per-webhook limit.
 let chain = Promise.resolve();
@@ -144,7 +149,7 @@ const setMsg = (podId, msg) => db.prepare('UPDATE pods SET discord_msg = ? WHERE
 async function syncPod(podId, create) {
   const pod = loadPod(podId);
   if (!pod) return;
-  if (pod.kind === 'pod') {
+  if (pod.kind === 'pod' && leagueAllowed(pod.leagueId)) {
     let msg = msgOf(podId);
     if (pod.status === 'discarded') {
       if (msg) { await request('DELETE', `/messages/${msg}`); setMsg(podId, null); }
@@ -238,7 +243,7 @@ export function podDeleted(podId, msg) {
 // kind, and deleted when that person is no longer waited on for it.
 function waitingOn(pod) {
   const w = new Map();
-  if (!pod || pod.status === 'discarded') return w;
+  if (!pod || pod.status === 'discarded' || !leagueAllowed(pod.leagueId)) return w;
   const name = `**${md(pod.name)}**`;
   // Who the pod waits on comes from its phase (lifecycle.js); this only words the ping.
   for (const x of podPhase(pod).waitingOn) {
@@ -274,7 +279,7 @@ async function syncPings(scope, wanted) {
 function tradeWanted(tradeId) {
   const t = db.prepare('SELECT * FROM trades WHERE id = ?').get(tradeId);
   const w = new Map();
-  if (t?.status === 'open' && t.turn_id) {
+  if (t?.status === 'open' && t.turn_id && leagueAllowed(t.league_id)) {
     const from = db.prepare('SELECT username FROM users WHERE id = ?').get(t.turn_id === t.a_id ? t.b_id : t.a_id)?.username || 'Someone';
     w.set(t.turn_id, { kind: `offer:${t.updated_at}`, text: `**${md(from)}** sent you a trade offer` });
   }
@@ -301,7 +306,7 @@ const wishKey = s => String(s || '').split(' // ')[0].trim().toLowerCase();
 function wishWanted(cardId) {
   const w = new Map();
   const c = db.prepare(`SELECT c.id, c.name, c.user_id, p.league_id, p.status, k.kind, l.status AS league_status FROM pool_cards c
-    JOIN pods p ON p.id = c.pod_id JOIN pod_packs k ON k.id = c.pack_id JOIN leagues l ON l.id = p.league_id WHERE c.id = ?`).get(cardId);
+    JOIN pods p ON p.id = c.pod_id JOIN pod_packs k ON k.id = c.pack_id JOIN leagues l ON l.id = p.league_id WHERE c.id = ? AND l.discord = 1`).get(cardId);
   if (!c || c.league_status !== 'active' || !['playing', 'awarded', 'done'].includes(c.status) || c.kind === 'precon' || c.kind === 'trade') return w;
   const owner = db.prepare('SELECT username FROM users WHERE id = ?').get(c.user_id)?.username || 'Someone';
   const wishers = db.prepare(`SELECT w.user_id FROM wishlist w JOIN league_members m ON m.league_id = w.league_id AND m.user_id = w.user_id AND m.left_at IS NULL
@@ -474,7 +479,7 @@ function nightBody(n) {
 }
 async function syncNight(id, create) {
   const n = nightSource(id);
-  if (!n) return;
+  if (!n || !leagueAllowed(n.leagueId)) return;
   const row = db.prepare('SELECT discord_msg, reminder_msg FROM game_nights WHERE id = ?').get(id);
   const body = nightBody(n);
   if (row.discord_msg || create) {
@@ -507,7 +512,7 @@ export function nightReminder(id) {
   if (!nightsEnabled()) return;
   enqueue(async () => {
     const n = nightSource(id);
-    if (!n || n.status !== 'open') return;
+    if (!n || n.status !== 'open' || !leagueAllowed(n.leagueId)) return;
     const ids = [];
     for (const p of n.rsvps.none) {
       const u = db.prepare('SELECT discord_id, is_test FROM users WHERE id = ?').get(p.id);
@@ -555,6 +560,7 @@ export function interactionsRoute(app, { onRsvp }) {
 
 // ---------- other posts ----------
 export function leagueEndedPost(league, recap) {
+  if (!leagueAllowed(league.id)) return Promise.resolve(false);
   const medals = ['🥇', '🥈', '🥉'];
   const top = recap.standings.filter(r => r.pods).slice(0, 3).map((r, i) => `${medals[i]} **${md(r.name)}** — ${r.wins} win${r.wins === 1 ? '' : 's'} in ${r.pods} pod${r.pods === 1 ? '' : 's'}`);
   const awards = recap.awards.slice(0, 10).map(a => `**${md(a.title)}**: ${a.winners.map(w => md(w.name)).join(', ')} (${md(a.value)})`);
@@ -576,8 +582,9 @@ export function announcementPost(text) {
   return postDiscord({ title: '📣 Announcement', url: SITE, description: cut(md(text), 3500), timestamp: new Date().toISOString() });
 }
 
-export function tradePost(text, leagueName) {
-  return postDiscord({ title: '🤝 Trade', url: `${SITE}/#trades`, description: cut(md(text), 3500), footer: { text: leagueName }, timestamp: new Date().toISOString() });
+export function tradePost(text, league) {
+  if (!leagueAllowed(league.id)) return Promise.resolve(false);
+  return postDiscord({ title: '🤝 Trade', url: `${SITE}/#trades`, description: cut(md(text), 3500), footer: { text: league.name }, timestamp: new Date().toISOString() });
 }
 
 export function testPost(by) {

@@ -15,7 +15,19 @@
 // when the request arrives from the local tunnel (a private address); anything
 // else is counted by its socket address.
 const PRIVATE_PEER = /^(::ffff:)?(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|^::1$|^f[cd]/i;
-export const clientIp = req => (PRIVATE_PEER.test(req.socket.remoteAddress || '') && req.get('cf-connecting-ip')) || req.ip || 'unknown';
+// One home or phone gets a whole IPv6 /64 (billions of addresses), so IPv6 is
+// counted by its /64; otherwise a new address per request would dodge every limit.
+export function networkOf(ip) {
+  const s = String(ip || '').trim().toLowerCase().split('%')[0];
+  if (!s.includes(':')) return s.slice(0, 64);
+  const v4 = s.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) return v4[1];
+  const [head, tail] = s.split('::');
+  const a = head ? head.split(':') : [], b = tail ? tail.split(':') : [];
+  const full = tail === undefined ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill('0'), ...b];
+  return `${full.slice(0, 4).map(x => (parseInt(x, 16) || 0).toString(16)).join(':')}::/64`;
+}
+export const clientIp = req => networkOf((PRIVATE_PEER.test(req.socket.remoteAddress || '') && req.get('cf-connecting-ip')) || req.ip || 'unknown');
 
 const num = (v, d) => (Number(v) > 0 ? Number(v) : d);
 export const LIMITS = {
@@ -31,7 +43,9 @@ const HEAVY = [
 ];
 // (Opening league packs isn't here: friends at one house share an IP, a pod
 // night opens dozens of packs at once, and each pack can only be opened once.)
-const isHeavy = req => HEAVY.some(([m, re]) => m === req.method && re.test(req.path));
+// Routes match in any case and with a trailing slash, so the limits do too.
+const pathOf = req => req.path.toLowerCase().replace(/\/+$/, '');
+const isHeavy = (req, path) => HEAVY.some(([m, re]) => m === req.method && re.test(path));
 
 const WINDOW_MS = 60e3;
 const counters = new Map(); // "tier|ip" -> { count, resetAt }
@@ -65,11 +79,12 @@ export function rateLimit(req, res, next) {
   const ip = clientIp(req);
   const all = hit('all', ip, LIMITS.all);
   if (!all.ok) return refuse(res, all, 'requests', 'all');
-  if (req.path.startsWith('/api/')) {
+  const path = pathOf(req);
+  if (path.startsWith('/api/')) {
     const api = hit('api', ip, LIMITS.api);
     res.set({ 'RateLimit-Limit': String(api.limit), 'RateLimit-Remaining': String(api.remaining), 'RateLimit-Reset': String(api.resetIn) });
     if (!api.ok) return refuse(res, api, 'requests', 'api');
-    if (isHeavy(req)) {
+    if (isHeavy(req, path)) {
       const heavy = hit('heavy', ip, LIMITS.heavy);
       if (!heavy.ok) return refuse(res, heavy, 'card or stats lookups', 'heavy');
     }

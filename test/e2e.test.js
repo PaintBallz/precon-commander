@@ -281,6 +281,10 @@ test('a new league starts with only its creator; others join with the code', asy
   assert.deepEqual(league.rules, { winnerPacks: 3, loserPacks: 2, absentPacks: 1, voteBonus: 1, showDecks: true });
   assert.deepEqual(league.limits, { min: 3, max: 16, podMin: 3, podMax: 4 });
   S.league = league.id; S.code = league.code;
+  // Discord posts are off until a site admin allows them for the league.
+  assert.equal(league.discord, false);
+  assert.equal((await nick.put(`/api/leagues/${league.id}`, { discord: true })).status, 403, 'not the league admin\'s call');
+  assert.equal((await ok(admin.put(`/api/leagues/${league.id}`, { discord: true }))).league.discord, true);
   for (const [c, precon] of [[nick, 'Animated Army'], [mike, 'Death Toll'], [joe, 'Joe Precon'], [dan, 'Dan Precon'], [eve, 'Eve Precon']]) await ok(c.put(`/api/leagues/${league.id}/precon`, { precon }));
 
   const { members } = await ok(mike.get('/api/members'));
@@ -1393,6 +1397,7 @@ test('a player can be made an admin and keeps playing; admins fill a league to 4
   const adminId = (await ok(admin.get('/api/auth/me'))).user.id;
   assert.equal((await lex.post(`/api/admin/users/${S.u.Nick.id}/admin`)).status, 403, 'can\'t make more admins');
   assert.equal((await lex.post(`/api/admin/users/${adminId}/reset-link`)).status, 403, 'can\'t get into the main admin account');
+  assert.equal((await lex.get('/api/admin/backups/app-auto-2026-01-01-000000.db')).status, 403, 'nor download backups');
   assert.equal((await lex.del(`/api/admin/users/${adminId}`)).status, 409);
   assert.equal((await lex.post(`/api/admin/users/${adminId}/signout`)).status, 403);
   assert.equal((await lex.put(`/api/admin/users/${adminId}`, { username: 'boss' })).status, 403);
@@ -1856,6 +1861,7 @@ test('house rules: banned precons and cards, swaps between pods, a rarity budget
   const u = {};
   for (const [name, c] of [['Hal', hal], ['Ike', ike], ['Jon', jo]]) u[name] = (await ok(c.post('/api/auth/signup', { agree: true, username: name, email: `${name.toLowerCase()}@example.com`, password: PW }))).user;
   const { league } = await ok(hal.post('/api/leagues', { name: 'House League', addEveryone: false }));
+  await ok(admin.put(`/api/leagues/${league.id}`, { discord: true }));
   for (const c of [ike, jo]) await ok(c.post('/api/leagues/join', { code: league.code }));
   const L = `/api/leagues/${league.id}`;
 
@@ -1963,8 +1969,9 @@ test('players change their username once, admins whenever; emails any time', asy
   assert.equal(r.user.username, 'Quinn');
   assert.equal(r.user.canRename, false, 'failed tries did not use it, this one did');
   assert.equal((await quin.put('/api/auth/profile', { username: 'Quinton' })).status, 403, 'only once');
-  await ok(quin.put('/api/auth/profile', { email: 'new.quin@example.com' }));
-  await ok(quin.put('/api/auth/profile', { email: 'newer.quin@example.com' }));
+  assert.equal((await quin.put('/api/auth/profile', { email: 'new.quin@example.com' })).status, 400, 'a new email takes the password');
+  await ok(quin.put('/api/auth/profile', { email: 'new.quin@example.com', password: PW }));
+  await ok(quin.put('/api/auth/profile', { email: 'newer.quin@example.com', password: PW }));
   await ok(client().post('/api/auth/login', { username: 'Quinn', password: PW }));
   await ok(client().post('/api/auth/login', { username: 'newer.quin@example.com', password: PW }));
   // Admins: as often as they like, for themselves and for players.
@@ -2097,6 +2104,55 @@ test('Discord: invite button, and finished pods, announcements and season recaps
   await ok(admin.put('/api/admin/announcement', { text: '' }));
   await new Promise(r => setTimeout(r, 300));
   assert.equal(anns(), ann, 'unticked: not posted; cleared: not posted');
+});
+
+test('security: strangers can\'t spam leagues or Discord, dodge limits or reuse stored tokens', async () => {
+  const from = (ip, c = {}) => (method, url, body) => fetch(BASE + url, { method, headers: { 'cf-connecting-ip': ip, 'Content-Type': 'application/json', ...c }, body: body && JSON.stringify(body) });
+  const sam = client(), tia = client();
+  await ok(sam.post('/api/auth/signup', { agree: true, username: 'Sam', email: 'sam@example.com', password: PW }));
+  await ok(tia.post('/api/auth/signup', { agree: true, username: 'Tia', email: 'tia@example.com', password: PW }));
+  // Leagues: 3 a day, and abandoned ones don't show to players.
+  const t0 = discordPosts.length;
+  for (let i = 0; i < 3; i++) {
+    const { league } = await ok(sam.post('/api/leagues', { name: `Spam ${i}` }));
+    if (i < 2) await ok(sam.post(`/api/leagues/${league.id}/leave`));
+  }
+  const seen = (await ok(tia.get('/api/leagues'))).leagues.filter(l => l.name.startsWith('Spam'));
+  assert.deepEqual(seen.map(l => l.name), ['Spam 2']);
+  // Game nights in a league nobody allowed: nothing reaches Discord, and 5 a day.
+  for (let i = 0; i < 5; i++) {
+    const { night } = await ok(sam.post('/api/nights', { startsAt: new Date(Date.now() + 864e5).toISOString(), note: 'spam-note' }));
+    await new Promise(r => setTimeout(r, 40));
+    await ok(sam.del(`/api/nights/${night.id}`));
+  }
+  assert.equal((await sam.post('/api/nights', { startsAt: new Date(Date.now() + 864e5).toISOString() })).status, 429);
+  await new Promise(r => setTimeout(r, 200));
+  assert.ok(!JSON.stringify(discordPosts.slice(t0)).includes('spam-note'));
+  // A Discord ID belongs to one account; test pings need an allowed league.
+  await ok(sam.put('/api/auth/profile', { discordId: '999999999999999999' }));
+  assert.equal((await tia.put('/api/auth/profile', { discordId: '999999999999999999' })).status, 409);
+  assert.equal((await sam.post('/api/discord/test-ping')).status, 403);
+  await ok(sam.post(`/api/leagues/${(await ok(sam.get('/api/leagues'))).myLeagueId}/leave`));
+  assert.equal((await sam.post('/api/leagues', { name: 'Spam 4' })).status, 429);
+  // Guessing: IPv6 counts by /64, and password checks have their own limit.
+  let r; let n = 0;
+  for (; n < 20; n++) { r = await from(`2001:db8:5:5::${n + 1}`)('POST', '/api/auth/login', { username: 'admin', password: 'nope' }); if (r.status === 429) break; }
+  assert.equal(n, 10);
+  assert.equal((await from('2001:db8:5:6::1')('POST', '/api/auth/login', { username: 'admin', password: 'nope' })).status, 401, 'the next network over is separate');
+  for (let i = 0; i < 10; i++) assert.equal((await tia.post('/api/auth/password', { current: `bad${i}`, password: 'Another2026' })).status, 400);
+  assert.equal((await tia.post('/api/auth/password', { current: PW, password: 'Another2026' })).status, 429);
+  assert.equal((await from('203.0.113.50')('POST', '/api/auth/login', { username: 'x'.repeat(5000), password: 'a' })).status, 401);
+  assert.equal((await from('203.0.113.51', { Cookie: 'pcc_sid=%E0%A4%A' })('GET', '/api/state')).status, 401, 'a broken cookie is just signed out');
+  assert.ok((await from('203.0.113.52')('GET', '/API/landing')).headers.get('ratelimit-limit'), 'any capitalisation counts');
+  // Stored sessions and reset links are hashes.
+  await ok(admin.post(`/api/admin/users/${S.u.Nick.id}/reset-link`));
+  const raw = new DatabaseSync(path.join(DATA_DIR, 'app.db'), { readOnly: true });
+  try {
+    const rows = [...raw.prepare('SELECT token FROM sessions').all(), ...raw.prepare('SELECT token FROM reset_tokens').all()];
+    assert.ok(rows.length && rows.every(x => x.token.startsWith('h:')));
+    assert.equal((await from('203.0.113.53', { Cookie: `pcc_sid=${encodeURIComponent(rows[0].token)}` })('GET', '/api/state')).status, 401);
+  } finally { raw.close(); }
+  assert.match((await anon.get('/')).headers.get('content-security-policy'), /script-src 'self'/);
 });
 
 test('per-IP rate limits: heavy endpoints, then everything, answer 429 with Retry-After', async () => {

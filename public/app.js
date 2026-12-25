@@ -104,7 +104,9 @@ const canAct = player => isAdmin() || player.id === S.me?.id;
 const spunPacks = p => p.packs.filter(k => k.status === 'ready' && k.source === 'wheel');
 const people = pod => [...(pod?.players || []), ...(pod?.absentees || [])];
 const findPack = (pod, id) => { for (const p of people(pod)) { const k = p.packs.find(k => k.id === id); if (k) return { ...k, player: p }; } return null; };
-const icon = (set, cls = '') => set?.icon ? `<img class="set-icon ${cls}" src="${esc(set.icon)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : '';
+// A set icon that won't load is hidden (inline onerror is blocked by the page's security policy).
+document.addEventListener('error', e => { if (e.target.classList?.contains('set-icon')) e.target.style.visibility = 'hidden'; }, true);
+const icon = (set, cls = '') => set?.icon ? `<img class="set-icon ${cls}" src="${esc(set.icon)}" alt="" loading="lazy">` : '';
 const pct = n => n >= 0.1 ? (n * 100).toFixed(1) + '%' : n > 0 ? (n * 100).toFixed(2) + '%' : '—';
 const typeLabel = t => ({ expansion: 'Expansion', core: 'Core', masters: 'Masters', draft_innovation: 'Draft Innovation' }[t] || t);
 const fmtDate = iso => new Date(iso).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
@@ -535,6 +537,7 @@ async function renderAccount(view) {
         ${me.canRename ? `<label>Username${me.isAdmin ? '' : ' <span class="dim small">(you can change this once)</span>'}<input name="username" value="${esc(me.username)}" required minlength="3" maxlength="20" autocomplete="off"></label>`
           : me.viewAs ? '' : `<p class="small muted" style="margin:0">Username: <b>${esc(me.username)}</b>. You've used your one change.</p>`}
         <label>${me.email ? `Email <span class="dim small">(for password recovery)</span> <span class="current-email">${esc(me.email)}</span>` : 'Email <span class="dim small">(for password recovery)</span>'}<input name="email" type="email" autocomplete="off" maxlength="254" placeholder="${me.email ? 'Enter a new email to change it' : 'Add an email'}"></label>
+        <label>Current password <span class="dim small">(only to change your email)</span><input name="password" type="password" autocomplete="current-password" maxlength="128"></label>
         <button class="btn gold">Save profile</button>
       </form>
       <form class="panel grid" id="pwForm">
@@ -589,6 +592,8 @@ async function renderAccount(view) {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.target));
     if (!f.email) delete f.email;
+    if (!f.email || !f.password) delete f.password;
+    if (f.email && !f.password) return toast('Enter your current password to change your email.', 'err');
     const renamed = f.username != null && f.username.trim() !== me.username;
     if (!renamed) delete f.username;
     if (renamed && !me.isAdmin && !await confirmBox('Change your username?', `You'll become <b>${esc(f.username.trim())}</b>. <b>You can only do this once.</b>`, 'Change username')) return;
@@ -783,8 +788,9 @@ async function renderLeague(view) {
     </div>
     ${isAdmin() ? `<div class="panel" style="margin-top:18px"><h2>Admin</h2><div class="row">
       ${active ? `<button class="btn" id="newCode">New invite code</button><button class="btn danger" id="endL">End league</button>` : ''}
+      ${S.discordPings ? `<button class="btn" id="discL">${league.discord ? 'Stop Discord posts' : 'Allow Discord posts'}</button>` : ''}
       <button class="btn danger" id="delL">${I.trash} Delete league</button></div>
-      <p class="small muted" style="margin:8px 0 0">Ending keeps everything as a read-only archive and frees the players to join another league. Deleting removes the league with all its pods, packs and pools.</p></div>` : ''}
+      <p class="small muted" style="margin:8px 0 0">Ending keeps everything as a read-only archive and frees the players to join another league. Deleting removes the league with all its pods, packs and pools.${S.discordPings ? ` Discord posts and pings from this league are <b>${league.discord ? 'on' : 'off'}</b>.` : ''}</p></div>` : ''}
     ${joinCreateForms()}`;
   wireJoinCreate(view);
   $('#copyCode', view)?.addEventListener('click', async () => {
@@ -829,6 +835,9 @@ async function renderLeague(view) {
   $('#newCode', view)?.addEventListener('click', async () => {
     if (!await confirmBox('New invite code?', 'The old code stops working.', 'New code')) return;
     try { await post(`/leagues/${league.id}/code`); await refreshLeague(); } catch (err) { fail(err); }
+  });
+  $('#discL', view)?.addEventListener('click', async () => {
+    try { await api(`/leagues/${league.id}`, { method: 'PUT', body: { discord: !league.discord } }); toast(league.discord ? 'Discord posts stopped.' : 'Discord posts allowed.', 'good'); await refreshLeague(); } catch (err) { fail(err); }
   });
   $('#endL', view)?.addEventListener('click', async () => {
     if (!await typedConfirm(`End ${esc(league.name)}?`, 'The league becomes a read-only archive (standings, history, pools) and its players can join other leagues. Running pods must be finished first.', 'END', 'End league')) return;
@@ -4023,7 +4032,7 @@ async function renderAdmin(view) {
       <section class="panel">
         <div class="spread"><h2 style="margin:0">Backups</h2><button class="btn sm gold" id="backupNow">Back up now</button></div>
         <p class="small muted">A full copy of the database is made every 24 hours (the newest 14 are kept) in <code>pre-con-commander/data/backups</code> on the server. Downloads hold every account's password hash and encrypted email: keep them private.</p>
-        <div class="admin-backups">${backups.backups.map(b => `<div class="spread small"><span>${fmtWhen(b.at)} · ${b.auto ? 'automatic' : 'manual'} · ${kb(b.size)}</span><a class="btn sm" href="/api/admin/backups/${encodeURIComponent(b.name)}" download>Download</a></div>`).join('') || '<p class="muted">No backups yet. The first automatic one is made a minute after the site starts.</p>'}</div>
+        <div class="admin-backups">${backups.backups.map(b => `<div class="spread small"><span>${fmtWhen(b.at)} · ${b.auto ? 'automatic' : 'manual'} · ${kb(b.size)}</span>${isAdminAccount() ? `<a class="btn sm" href="/api/admin/backups/${encodeURIComponent(b.name)}" download>Download</a>` : ''}</div>`).join('') || '<p class="muted">No backups yet. The first automatic one is made a minute after the site starts.</p>'}</div>
       </section>
     </div>`;
 

@@ -20,6 +20,10 @@ export const RULE_LIMITS = { winnerPacks: [0, 10], loserPacks: [0, 10], absentPa
 export const HOUSE_DEFAULTS = { bannedPrecons: [], bannedCards: [], swapCap: null, maxMythics: null, maxRares: null };
 export const HOUSE_LIMITS = { bannedPrecons: 1000, bannedCards: 300, number: [0, 100] };
 if (!db.prepare("SELECT 1 FROM pragma_table_info('leagues') WHERE name = 'house'").get()) db.exec("ALTER TABLE leagues ADD COLUMN house TEXT NOT NULL DEFAULT '{}'");
+// Whether the league's pods, pings, trades and game nights go to the site's
+// Discord channel. Anyone can start a league, so a site admin turns this on;
+// leagues from before the switch keep posting.
+if (!db.prepare("SELECT 1 FROM pragma_table_info('leagues') WHERE name = 'discord'").get()) db.exec('ALTER TABLE leagues ADD COLUMN discord INTEGER NOT NULL DEFAULT 0; UPDATE leagues SET discord = 1;');
 // The front face, lower case: how card names are compared for bans and wishlists.
 export const cardKey = s => String(s || '').split(' // ')[0].trim().toLowerCase();
 export const isBannedPrecon = (league, precon) => !!precon && (league?.house?.bannedPrecons || []).some(n => n.toLowerCase() === String(precon).trim().toLowerCase());
@@ -40,7 +44,7 @@ function leagueOf(r) {
   return {
     id: r.id, name: r.name, code: r.code, status: r.status, createdAt: r.created_at, createdBy: r.created_by, endedAt: r.ended_at || null,
     rules: { ...DEFAULT_RULES, ...JSON.parse(r.rules || '{}') }, wheel: JSON.parse(r.wheel || '{}'),
-    house: { ...HOUSE_DEFAULTS, ...JSON.parse(r.house || '{}') },
+    house: { ...HOUSE_DEFAULTS, ...JSON.parse(r.house || '{}') }, discord: !!r.discord,
   };
 }
 export const getLeague = id => leagueOf(db.prepare('SELECT * FROM leagues WHERE id = ?').get(id));
@@ -100,13 +104,14 @@ export function removeMember(leagueId, userId, { kicked = false } = {}) {
 export const wasKicked = (leagueId, userId) =>
   !!db.prepare('SELECT 1 FROM league_members WHERE league_id = ? AND user_id = ? AND kicked = 1').get(leagueId, userId);
 
-export function createLeague({ name, createdBy, wheel, rules = DEFAULT_RULES }) {
+export function createLeague({ name, createdBy, wheel, rules = DEFAULT_RULES, discord = false }) {
   const id = crypto.randomUUID();
-  db.prepare(`INSERT INTO leagues (id, name, code, status, created_at, created_by, rules, wheel) VALUES (?, ?, ?, 'active', ?, ?, ?, ?)`)
-    .run(id, name, newCode(), now(), createdBy || null, JSON.stringify(rules), JSON.stringify(wheel || {}));
+  db.prepare(`INSERT INTO leagues (id, name, code, status, created_at, created_by, rules, wheel, discord) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?)`)
+    .run(id, name, newCode(), now(), createdBy || null, JSON.stringify(rules), JSON.stringify(wheel || {}), discord ? 1 : 0);
   return getLeague(id);
 }
-export function updateLeague(id, { name, rules, wheel, house }) {
+export function updateLeague(id, { name, rules, wheel, house, discord }) {
+  if (discord != null) db.prepare('UPDATE leagues SET discord = ? WHERE id = ?').run(discord ? 1 : 0, id);
   if (name != null) db.prepare('UPDATE leagues SET name = ? WHERE id = ?').run(name, id);
   if (house) db.prepare('UPDATE leagues SET house = ? WHERE id = ?').run(JSON.stringify(house), id);
   if (rules) db.prepare('UPDATE leagues SET rules = ? WHERE id = ?').run(JSON.stringify(rules), id);
@@ -146,7 +151,7 @@ export function migrateToLeagues(defaultWheel) {
   if (!orphans.length) return;
   transaction(() => {
     const first = db.prepare(`SELECT created_by FROM pods WHERE league_id IS NULL AND created_by IS NOT NULL ORDER BY created_at LIMIT 1`).get();
-    const league = createLeague({ name: 'League 1', createdBy: first?.created_by, wheel: defaultWheel });
+    const league = createLeague({ name: 'League 1', createdBy: first?.created_by, wheel: defaultWheel, discord: true });
     const played = db.prepare(`SELECT DISTINCT user_id FROM pod_players pp JOIN pods p ON p.id = pp.pod_id WHERE p.league_id IS NULL`).all().map(r => r.user_id);
     const others = db.prepare('SELECT id FROM users WHERE is_admin = 0 ORDER BY created_at').all().map(r => r.id);
     const members = [...new Set([...played, ...others])].slice(0, Math.max(LEAGUE_MAX, played.length));
